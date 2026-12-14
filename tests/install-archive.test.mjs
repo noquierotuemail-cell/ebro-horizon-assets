@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32, deflateRawSync } from 'node:zlib';
-import { inspectInstallArchive, parseAndroidManifest } from '../adb/install-archive.mjs';
+import { inspectInstallArchive, inspectStandardApks, parseAndroidManifest } from '../adb/install-archive.mjs';
 
 const encode = value => new TextEncoder().encode(value);
 const join = parts => new Uint8Array(Buffer.concat(parts.map(part => Buffer.from(part))));
@@ -253,4 +253,59 @@ test('AbortSignal prevents work and cancels pending reads', async () => {
   const active = new AbortController();
   const slow = { name: 'synthetic.apk', size: 100, slice() { active.abort(new DOMException('Cancelado', 'AbortError')); return new Blob([new Uint8Array(100)]); } };
   await assert.rejects(inspectInstallArchive(slow, { signal: active.signal }), { name: 'AbortError' });
+});
+
+test('Standard separate APK metadata follows the selection order and real manifests, not filenames', async () => {
+  const selected = [
+    file(apk({ packageName: 'com.ebro.horizon.agent', versionCode: 12 }), 'unrelated-name.apk'),
+    file(apk({ packageName: 'com.example.other', versionCode: 23 }), 'com.ebro.horizon.beta.APK'),
+  ];
+  assert.deepEqual(await inspectStandardApks(selected), [
+    { format: 'apk', packageName: 'com.ebro.horizon.agent', versionCode: '12', splitNames: [], extractedBytes: selected[0].size, obbCount: 0, obbEntries: [] },
+    { format: 'apk', packageName: 'com.example.other', versionCode: '23', splitNames: [], extractedBytes: selected[1].size, obbCount: 0, obbEntries: [] },
+  ]);
+});
+
+test('Standard split APK inspection accepts an unordered complete group with exact long versions', async () => {
+  const version = { versionCode: 0xffffffff, versionCodeMajor: 2097152 };
+  const selected = [
+    file(apk({ ...version, split: 'config.xhdpi' }), 'first.apk'),
+    file(apk({ ...version, split: 'config.es' }, { method: 8 }), 'second.apk'),
+    file(apk(version), 'last.apk'),
+  ];
+  assert.deepEqual(await inspectStandardApks(selected, { split: true }), [{
+    format: 'split-apk', packageName: 'com.example.demo', versionCode: '9007203549708287',
+    splitNames: ['config.es', 'config.xhdpi'], extractedBytes: selected.reduce((total, part) => total + part.size, 0), obbCount: 0, obbEntries: [],
+  }]);
+});
+
+test('Standard split groups reject mismatched package/version, missing or duplicate base, and duplicate splits', async () => {
+  const groups = [
+    [apk(), apk({ packageName: 'com.other.app', split: 'config.es' })],
+    [apk(), apk({ versionCode: 8, split: 'config.es' })],
+    [apk(), apk({ versionCodeMajor: 1, split: 'config.es' })],
+    [apk({ split: 'config.es' })],
+    [apk(), apk()],
+    [apk(), apk({ split: 'config.es' }), apk({ split: 'config.es' })],
+    [apk(), apk({ split: 'base' })],
+  ];
+  for (const group of groups) await assert.rejects(inspectStandardApks(group.map((bytes, index) => file(bytes, index + '.apk')), { split: true }), /paquete|versión|base|split/i);
+});
+
+test('Standard separate installation rejects standalone splits and keeps ZIP integrity checks', async () => {
+  await assert.rejects(inspectStandardApks([file(apk({ split: 'config.es' }))]), /split|base/i);
+  await assert.rejects(inspectStandardApks([file(apk({}, { crc: 1 }))]), /CRC|integridad/i);
+  await assert.rejects(inspectStandardApks([file(apk()), file(apk({ split: 'config.es' }, { crc: 1 }))], { split: true }), /CRC|integridad/i);
+});
+
+test('Standard APK selection validates files before reading and honors cancellation', async () => {
+  await assert.rejects(inspectStandardApks([]), /APK/i);
+  await assert.rejects(inspectStandardApks([file(apk(), 'archive.xapk')]), /APK/i);
+  const oversized = { name: 'large.apk', size: 1024 ** 3 + 1, slice() { throw new Error('Must not read oversized input'); } };
+  await assert.rejects(inspectStandardApks([oversized]), /1 GiB/i);
+  const controller = new AbortController(); controller.abort(new DOMException('Cancelado', 'AbortError'));
+  await assert.rejects(inspectStandardApks([file(apk())], { signal: controller.signal }), { name: 'AbortError' });
+  const active = new AbortController();
+  const slow = { name: 'slow.apk', size: 100, slice() { active.abort(new DOMException('Cancelado', 'AbortError')); return new Blob([new Uint8Array(100)]); } };
+  await assert.rejects(inspectStandardApks([slow], { signal: active.signal }), { name: 'AbortError' });
 });

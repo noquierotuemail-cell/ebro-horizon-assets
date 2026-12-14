@@ -9,7 +9,7 @@ const file = new File(['data'], 'fixture.apk');
 
 function vehicle(options = {}) {
   const calls = [], uploads = new Map();
-  let connected = true, installed = false;
+  let connected = true, installed = options.initialInstalled === true;
   const adapter = {
     current: () => connected,
     async push(blob, path, signal) { signal?.throwIfAborted(); calls.push(['push', path]); uploads.set(path, BigInt(blob.size)); if (options.badUpload) uploads.set(path, 0n); },
@@ -120,6 +120,18 @@ test('dumpsys split revision suffixes are distinct from split names', { skip: !k
   const options = { splits: 'base:10, config.xhdpi:12', paths: 'package:/data/app/fixture/base.apk\npackage:/data/app/fixture/split.apk\n' };
   assert.equal((await execute(vehicle(options), { metadata: meta })).status, 'success');
   await assert.rejects(execute(vehicle({ ...options, splits: 'base:10, config.mdpi:12' }), { metadata: meta }), error => error.uncertain === true);
+});
+
+test('standard split APK verification checks actual names, not only the number of paths', { skip: !kit }, async () => {
+  const meta = { ...metadata, format: 'split-apk', splitNames: ['config.xhdpi'] };
+  const options = { initialInstalled: true, splits: 'base:10, config.xhdpi:12', paths: 'package:/data/app/fixture/base.apk\npackage:/data/app/fixture/split.apk\n' };
+  const v = vehicle(options);
+  assert.equal((await kit.verifyInstallation(v.adapter, meta, 10)).packageName, metadata.packageName);
+  assert(v.calls.some(c => c[1] === `pm path --user 10 '${metadata.packageName}'`));
+  assert(v.calls.some(c => c[1] === `dumpsys package '${metadata.packageName}'`));
+  for (const splits of ['base:10, config.mdpi:12', 'base:10, base:12', 'config.xhdpi:12']) {
+    await assert.rejects(kit.verifyInstallation(vehicle({ ...options, splits }).adapter, meta, 10), /partes/i);
+  }
 });
 
 test('internal commit timeout and failure after Installed leave a checkable outcome', { skip: !kit }, async () => {

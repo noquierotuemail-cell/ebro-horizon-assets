@@ -23,6 +23,7 @@ const paths = new Set([
   "/adb/desay-installer.mjs",
   "/adb/desay-helper.mjs",
   "/adb/pending-install.mjs",
+  "/adb/post-install-permissions.mjs",
   "/adb/ota.html",
   "/adb/ota.js",
   "/adb/ota.css",

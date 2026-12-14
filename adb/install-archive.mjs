@@ -361,6 +361,34 @@ async function inspectApk(blob, signal) {
   const bytes = await readSlice(content, 0, content.size, signal);
   const identity = parseAndroidManifest(bytes); checkAbort(signal); return identity;
 }
+
+export async function inspectStandardApks(files, { split = false, signal } = {}) {
+  checkAbort(signal);
+  if (!Array.isArray(files) || !files.length) fail('Selecciona al menos un archivo APK.');
+  const parts = [];
+  for (const file of files) {
+    checkAbort(signal);
+    if (!file || !Number.isSafeInteger(file.size) || file.size < 0 || typeof file.slice !== 'function' || !/\.apk$/i.test(String(file.name ?? ''))) fail('Selecciona archivos APK válidos.');
+    if (file.size > LIMITS.compressedBytes) fail('Un APK supera el límite de 1 GiB.');
+    const identity = await inspectApk(file, signal);
+    if (!split && identity.splitName !== null) fail('Este APK es un split. Selecciona también el APK base y elige «Instalar juntas».');
+    parts.push({ identity, size: file.size });
+  }
+  checkAbort(signal);
+  if (!split) return parts.map(({ identity, size }) => ({ format: 'apk', packageName: identity.packageName, versionCode: identity.versionCode, splitNames: [], extractedBytes: size, obbCount: 0, obbEntries: [] }));
+  const bases = parts.filter(part => part.identity.splitName === null);
+  if (bases.length !== 1) fail('La instalación conjunta debe contener exactamente un APK base.');
+  const base = bases[0], splitNames = new Set();
+  for (const part of parts) {
+    if (part.identity.packageName !== base.identity.packageName || part.identity.versionCode !== base.identity.versionCode) fail('Todos los APK de la instalación conjunta deben tener el mismo paquete y versión.');
+    if (part !== base) {
+      if (part.identity.splitName === 'base' || splitNames.has(part.identity.splitName)) fail('La instalación conjunta contiene nombres de split duplicados o reservados.');
+      splitNames.add(part.identity.splitName);
+    }
+  }
+  return [{ format: 'split-apk', packageName: base.identity.packageName, versionCode: base.identity.versionCode, splitNames: [...splitNames].sort(), extractedBytes: parts.reduce((total, part) => total + part.size, 0), obbCount: 0, obbEntries: [] }];
+}
+
 function jsonInteger(value, label) {
   if (typeof value === 'number') { if (!Number.isSafeInteger(value) || value < 0) fail('El manifiesto XAPK contiene ' + label + ' sin precisión o no válido.'); return BigInt(value); }
   if (typeof value !== 'string' || !/^\d+$/.test(value) || value.length > 20) fail('El manifiesto XAPK contiene ' + label + ' no válido.');
