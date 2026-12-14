@@ -61,7 +61,7 @@ test('tokens in query strings are never redeemed', async () => {
 
 test('A valid session can load the protected installer resources', async () => {
   const assets = authEnv(async request => new Response(await readFile(new URL('..' + new URL(request.url).pathname, import.meta.url))));
-  for (const path of ['/adb/installer.css', '/adb/install-archive.mjs', '/adb/sessionwriter.mjs', '/adb/install-method.mjs', '/adb/desay-installer.mjs', '/adb/desay-helper.mjs', '/adb/vendor/sop6-sessionwriter.dex']) {
+  for (const path of ['/adb/installer.css', '/adb/install-archive.mjs', '/adb/sessionwriter.mjs', '/adb/install-method.mjs', '/adb/desay-installer.mjs', '/adb/desay-helper.mjs', '/adb/post-install-permissions.mjs', '/adb/vendor/sop6-sessionwriter.dex']) {
     const response = await app.fetch(new Request(origin+path,{headers:authed}), assets, {});
     assert.equal(response.status,200,path);
     const bytes = Buffer.from(await response.arrayBuffer());

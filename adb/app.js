@@ -1,15 +1,16 @@
 import { quote, validPackage, devicePath, safeFileName, packagesFrom, packagePaths, normalizeShellCommand, parseStorage, formatBytes, runShell, collectBinary } from './core.mjs';
-import { inspectInstallArchive } from './install-archive.mjs';
-import { installWithSessionWriter, verifyInstallation, installationDiagnosis } from './sessionwriter.mjs';
+import { inspectInstallArchive, inspectStandardApks } from './install-archive.mjs';
+import { command, parsePackageVersion, installWithSessionWriter, verifyInstallation, installationDiagnosis } from './sessionwriter.mjs';
 import { readDeviceProfile, selectInstallMethod } from './install-method.mjs';
 import { installWithDesay, verifyAndCleanDesay } from './desay-installer.mjs';
 import { loadPendingInstall, savePendingInstall, clearPendingInstall } from './pending-install.mjs';
+import { hasPostInstallPermissions, applyPostInstallPermissions } from './post-install-permissions.mjs';
 
 const L = window.HabroAdbLib;
 const $ = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
 const state = { adb: null, device: null, attempt: 0, connecting: false, apps: [], filter: 'all', selected: new Set(), user: null, currentApp: null, operation: null, command: null, screen: null, screenAttempt: 0, screenStarting: null, history: [], historyIndex: 0, filesPath: '/sdcard/Download', files: [] };
-const installer = { file: null, metadata: null, inspection: null, revision: 0, busy: false, pending: loadPendingInstall(globalThis.localStorage), build: '', profile: null };
+const installer = { file: null, metadata: null, inspection: null, revision: 0, busy: false, pending: loadPendingInstall(globalThis.localStorage), permissionRetries: [], build: '', profile: null };
 const SCRCPY_PATH = '/data/local/tmp/habro-scrcpy-3.3.3.jar';
 const SCRCPY_HASH = '7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0';
 const icon = name => `<i data-icon="${name}"></i>`;
@@ -230,11 +231,49 @@ async function pushFile(adb, file, destination, signal, label = file.name) {
 }
 function installerTransport(adb) {
   return {
+    serial: adb.serial,
     current: () => state.adb === adb,
     run: (command, options) => shell(command, adb, options),
     push: (file, path, signal, label) => pushFile(adb, file, path, signal, label),
     size: (path, signal) => withSync(adb, async sync => (await sync.lstat(path)).size, signal),
   };
+}
+async function preparePermissionSetup(transport, metadata, user, signal) {
+  if (!hasPostInstallPermissions(metadata.packageName)) return null;
+  const before = await command(transport, `pm list packages --show-versioncode --user ${user} ${quote(metadata.packageName)}`, { signal });
+  return { newInstall: parsePackageVersion(before.stdout, metadata.packageName) === null };
+}
+async function configureInstalledPermissions(transport, metadata, user, context, signal) {
+  if (!hasPostInstallPermissions(metadata.packageName)) return null;
+  if (context?.newInstall === false) return { status: 'skipped', summary: 'Actualización: se conservan los permisos existentes.', diagnostic: '' };
+  if (context?.newInstall !== true) return { status: 'partial', summary: 'Permisos sin configurar: no se pudo confirmar si era una instalación nueva.', diagnostic: 'El intento anterior no conservó el estado previo del paquete. No se han cambiado sus permisos.' };
+  let report;
+  try {
+    report = await applyPostInstallPermissions({ transport, packageName: metadata.packageName, user, signal, onStage: label => { progress(label); text('installerResultText', label); } });
+  } catch (error) {
+    report = { status: 'partial', summary: 'La aplicación está instalada; no se ha completado la comprobación de permisos.', diagnostic: String(error.message || error) };
+  }
+  installer.permissionRetries = installer.permissionRetries.filter(item => item.serial !== transport.serial || item.user !== user || item.metadata.packageName !== metadata.packageName);
+  if (typeof transport.serial === 'string' && transport.serial && report.status === 'partial' && (!report.results || report.results.some(result => result.status === 'unverified'))) {
+    installer.permissionRetries.push({ serial: transport.serial, user, metadata, newInstall: true });
+  }
+  return report;
+}
+function showVerifiedInstall(result, metadata, user, obbUnverified = false) {
+  const permissions = result.permissionReport;
+  const incompletePermissions = permissions?.status === 'partial';
+  const incompleteObb = result.status === 'partial' || obbUnverified;
+  const title = incompletePermissions ? 'Aplicación instalada; revisa los permisos' : incompleteObb ? 'Aplicación instalada; revisa los datos OBB' : 'Aplicación instalada y verificada';
+  const message = `${result.packageName}\nVersión ${result.versionCode} · Usuario Android ${user}${permissions?.summary ? '\n' + permissions.summary : ''}${result.obbSkipped?.length ? '\nNo se pudieron copiar estos archivos:\n' + result.obbSkipped.join('\n') : ''}${obbUnverified ? '\nEsta comprobación no verifica los archivos OBB.' : ''}${result.cleanupPending ? '\nQuedan archivos temporales propios por limpiar.' : ''}`;
+  const diagnostic = [result.diagnostic, permissions?.diagnostic].filter(Boolean).join('\n\n');
+  installerResult(incompletePermissions || incompleteObb ? 'warning' : 'success', title, message, diagnostic);
+  activity(`${title} · ${metadata.packageName} · versión ${metadata.versionCode}${permissions?.summary ? ' · ' + permissions.summary : ''}`, incompletePermissions || incompleteObb);
+}
+function showInstallBatch(results, user) {
+  const incompletePermissions = results.some(result => result.permissionReport?.status === 'partial');
+  const message = `Usuario Android ${user}\n\n` + results.map(result => `${result.packageName} · versión ${result.versionCode}\n${result.permissionReport?.summary || 'Instalación verificada.'}`).join('\n\n');
+  const diagnostic = results.map(result => [result.packageName, result.diagnostic, result.permissionReport?.diagnostic].filter(Boolean).join('\n')).join('\n\n');
+  installerResult(incompletePermissions ? 'warning' : 'success', incompletePermissions ? 'Aplicaciones instaladas; revisa los permisos' : 'Aplicaciones instaladas y verificadas', message, diagnostic);
 }
 function syncInstaller() {
   const busy = installer.busy || !!state.operation;
@@ -249,6 +288,9 @@ function syncInstaller() {
   text('installerPendingText', installer.pending ? `${installer.pending.metadata.packageName} · versión ${installer.pending.metadata.versionCode}\nComprueba este intento antes de iniciar otro.${installer.pending.method === 'desay' ? ' El seguimiento se conserva hasta verificar el estado y la terminación del intento anterior.' : ' Cerrar el seguimiento solo descarta este aviso; no detiene una instalación de Android.'}` : '');
   $('installerVerify').disabled = !state.adb || busy || !installer.pending;
   $('installerDismiss').disabled = busy || installer.pending?.method === 'desay';
+  $('installerPermissionsPending').hidden = !installer.permissionRetries.length;
+  text('installerPermissionsPendingText', installer.permissionRetries.map(item => `${item.metadata.packageName} · Usuario Android ${item.user}`).join('\n'));
+  $('installerRetryPermissions').disabled = busy || !!installer.pending || !state.adb || !installer.permissionRetries.some(item => item.serial === state.adb.serial && item.user === state.user);
   $('openEngineering').disabled = !state.adb || busy;
   $('engineeringCode').disabled = busy;
   const hints = { auto: 'HABRO elige el método compatible con el sistema y el archivo. El resultado se comprueba en el coche.', standard: 'Opción avanzada: instalación Android habitual de un APK para el usuario activo.', sessionwriter: 'Opción avanzada: SessionWriter actual para APK o XAPK en ROM SOP6 / SOP7 y usuario Android 0.', desay: 'Opción avanzada: auxiliar DesaySV/G7PH para APK y usuario Android 0. Requiere el binario privado validado.' };
@@ -298,41 +340,45 @@ async function startGuidedInstall() {
   if (!file || !metadata) throw new Error('Selecciona un archivo válido y espera a que termine su comprobación.');
   const method = selectInstallMethod(metadata.format, installer.profile, $('installerMethod').value);
   installer.busy = true; syncControls();
-  let transcript = '', started = false;
+  let transcript = '', started = false, permissionContext = null;
   try {
     await withInstallerLock(adb, async () => {
+      assertSession(adb);
       if (method === 'standard') {
-        started = await installFiles([file]);
+        started = await installFiles([file], { inspected: [metadata], lockHeld: true });
         if (!started) return;
-        await verifyInstallation(installerTransport(adb), metadata, user);
         installer.pending = null;
-        installerResult('success', 'Aplicación instalada y verificada', `${metadata.packageName}\nVersión ${metadata.versionCode} · Usuario Android ${user}`);
       } else {
         const details = `${file.name} · ${formatBytes(file.size)}\n${metadata.packageName} · versión ${metadata.versionCode}\n\nSe instalará para el usuario Android 0. La app existente podrá actualizarse.${metadata.obbCount ? ` El XAPK puede sustituir ${metadata.obbCount} ${metadata.obbCount === 1 ? 'archivo OBB' : 'archivos OBB'} de esta aplicación.` : ''}\nMantén el cable conectado hasta recibir el resultado.`;
         if (!await confirmAction('Instalar esta aplicación', details, 'Instalar')) return;
         assertSession(adb); started = true;
         installerResult('progress', 'Preparando la instalación', 'Comprobando el sistema…');
         const install = method === 'desay' ? installWithDesay : installWithSessionWriter;
-        const result = await withOperation('Preparando instalación', (session, signal) => install({
-          file, metadata, transport: installerTransport(session), signal,
-          onInvoking: ({ temporary }) => {
-            if (loadPendingInstall(globalThis.localStorage)) throw new Error('Hay una instalación anterior pendiente de comprobar.');
-            const pending = { metadata, user: 0, serial: adb.serial, method: 'desay', temporary };
-            savePendingInstall(pending, globalThis.localStorage); installer.pending = pending;
-          },
-          onStage: label => { const message = automatic ? label.replace(/SOP6 \/ SOP7|DesaySV|Desay|Monji|app_process/gi, 'del sistema') : label; progress(message); text('installerResultText', message); },
-          onLog: chunk => { transcript = (transcript + chunk).slice(-64000); },
-        }));
+        const result = await withOperation('Preparando instalación', async (session, signal) => {
+          const transport = installerTransport(session);
+          permissionContext = await preparePermissionSetup(transport, metadata, 0, signal);
+          const installed = await install({
+            file, metadata, transport, signal,
+            onInvoking: ({ temporary }) => {
+              if (loadPendingInstall(globalThis.localStorage)) throw new Error('Hay una instalación anterior pendiente de comprobar.');
+              const pending = { metadata, user: 0, serial: adb.serial, method: 'desay', temporary, ...permissionContext };
+              savePendingInstall(pending, globalThis.localStorage); installer.pending = pending;
+            },
+            onStage: label => { const message = automatic ? label.replace(/SOP6 \/ SOP7|DesaySV|Desay|Monji|app_process/gi, 'del sistema') : label; progress(message); text('installerResultText', message); },
+            onLog: chunk => { transcript = (transcript + chunk).slice(-64000); },
+          });
+          installed.permissionReport = await configureInstalledPermissions(transport, metadata, 0, permissionContext, signal);
+          return installed;
+        });
         if (method === 'desay') { clearPendingInstall(globalThis.localStorage); installer.pending = null; }
-        installerResult(result.status === 'partial' ? 'warning' : 'success', result.status === 'partial' ? 'App instalada; faltan datos OBB' : 'Aplicación instalada y verificada', `${result.packageName}\nVersión ${result.versionCode} · Usuario Android 0${result.obbSkipped.length ? '\nNo se pudieron copiar estos archivos:\n' + result.obbSkipped.join('\n') : ''}${result.cleanupPending ? '\nLa instalación está verificada, pero quedan archivos temporales por limpiar.' : ''}`, result.diagnostic);
-        activity(`${result.status === 'partial' ? 'Instalación con OBB pendientes' : 'Instalación verificada'} · ${result.packageName} · versión ${result.versionCode}`);
+        showVerifiedInstall(result, metadata, 0);
         if (state.adb === adb) await refreshApps().catch(() => activity('La instalación está verificada. Actualiza la lista de aplicaciones cuando vuelva la conexión.', true));
       }
       if (started) $('installerResult').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
   } catch (error) {
     const uncertain = error.uncertain || (method === 'standard' && started);
-    if (uncertain) installer.pending = { metadata, user: method === 'standard' ? user : 0, serial: adb.serial, method, temporary: error.temporary };
+    if (uncertain) installer.pending = { metadata: error.metadata || metadata, user: method === 'standard' ? user : 0, serial: adb.serial, method, temporary: error.temporary, ...(error.permissionContext || permissionContext) };
     const cancelled = error.name === 'AbortError' && !uncertain;
     const reason = automatic ? 'No se ha podido completar la instalación con el método compatible. Consulta el diagnóstico avanzado para ver el motivo.' : (installationDiagnosis([error.message, error.stdout, error.stderr].join('\n')) || error.message);
     const message = uncertain ? 'Android puede haber completado la instalación. Reconecta y pulsa «Comprobar instalación» antes de reintentar.' : reason;
@@ -342,17 +388,50 @@ async function startGuidedInstall() {
 }
 async function verifyPendingInstall() {
   const pending = installer.pending, adb = requireAdb(); if (!pending) return;
+  if (state.command || state.operation || installer.busy) throw new Error('Espera a que termine la operación en curso antes de comprobar la instalación.');
   if (pending.serial && adb.serial !== pending.serial) throw new Error('Conecta el mismo dispositivo para comprobar esta instalación.');
   installer.busy = true; syncControls();
   try {
-    const result = await withOperation('Comprobando instalación', () => pending.method === 'desay' ? verifyAndCleanDesay(installerTransport(adb), pending.metadata, pending.temporary) : verifyInstallation(installerTransport(adb), pending.metadata, pending.user));
+    const result = await withInstallerLock(adb, () => {
+      assertSession(adb);
+      return withOperation('Comprobando instalación', async (session, signal) => {
+        const transport = installerTransport(session);
+        const installed = await (pending.method === 'desay' ? verifyAndCleanDesay(transport, pending.metadata, pending.temporary) : verifyInstallation(transport, pending.metadata, pending.user));
+        if (installed.status !== 'failed') installed.permissionReport = await configureInstalledPermissions(transport, pending.metadata, pending.user, pending, signal);
+        return installed;
+      });
+    });
     if (pending.method === 'desay') clearPendingInstall(globalThis.localStorage);
     installer.pending = null;
     if (result.status === 'failed') installerResult('error', 'No se ha instalado la versión elegida', `El intento anterior ha terminado. ${result.actualVersion === null ? 'La aplicación no aparece instalada.' : 'Versión instalada: ' + result.actualVersion + '.'} Puedes revisar el diagnóstico y volver a intentarlo.${result.cleanupPending ? '\nQuedan temporales propios por limpiar.' : ''}`);
-    else installerResult(pending.metadata.obbCount ? 'warning' : 'success', pending.metadata.obbCount ? 'Versión confirmada en el coche' : 'Aplicación instalada y verificada', `${result.packageName}\nVersión ${result.versionCode} · Usuario Android ${pending.user}${pending.metadata.obbCount ? '\nLa aplicación y sus partes están presentes. Esta comprobación no verifica los archivos OBB.' : ''}${result.cleanupPending ? '\nLa instalación está verificada, pero quedan archivos temporales por limpiar.' : ''}`);
+    else showVerifiedInstall(result, pending.metadata, pending.user, !!pending.metadata.obbCount);
     await refreshApps().catch(() => {});
   } catch (error) { installerResult('warning', 'La instalación sigue sin confirmar', error.message + '\nRevisa el diagnóstico y la lista de aplicaciones antes de volver a instalar.', $('installerLog').textContent + '\nComprobación posterior: ' + error.message); }
   finally { installer.busy = false; syncControls(); }
+}
+async function retryInstalledPermissions() {
+  const adb = requireAdb(), user = activeUser();
+  if (state.command || state.operation || installer.busy || installer.pending) throw new Error('Termina la operación o comprueba la instalación pendiente antes de reintentar los permisos.');
+  const retries = installer.permissionRetries.filter(item => item.serial === adb.serial && item.user === user);
+  if (!retries.length) throw new Error('Conecta el mismo coche y usuario Android para completar los permisos pendientes.');
+  installer.busy = true; syncControls();
+  const results = [];
+  try {
+    await withInstallerLock(adb, () => {
+      assertSession(adb);
+      return withOperation('Comprobando permisos pendientes', async (session, signal) => {
+        const transport = installerTransport(session);
+        for (const retry of retries) {
+          const installed = await verifyInstallation(transport, retry.metadata, retry.user);
+          installed.permissionReport = await configureInstalledPermissions(transport, retry.metadata, retry.user, retry, signal);
+          results.push(installed); showVerifiedInstall(installed, retry.metadata, retry.user);
+          if (results.length > 1) showInstallBatch(results, user);
+        }
+      });
+    });
+  } catch (error) {
+    installerResult('warning', 'Permisos pendientes de comprobar', 'No se ha podido confirmar la misma aplicación y versión en este coche.\n' + error.message, $('installerLog').textContent);
+  } finally { installer.busy = false; syncControls(); }
 }
 async function openEngineering() {
   const code = $('engineeringCode').value.trim();
@@ -363,43 +442,77 @@ async function openEngineering() {
     $('engineeringCode').value = ''; toast('Petición enviada. Revisa el menú y la clave en la pantalla del coche.'); activity('Apertura del menú OTA solicitada');
   });
 }
-async function installFiles(files) {
+async function installFiles(files, { inspected = null, lockHeld = false } = {}) {
   installer.pending ||= loadPendingInstall(globalThis.localStorage);
   if (installer.pending) throw new Error('Comprueba la instalación anterior pendiente antes de iniciar otra.');
   if (!files.length) return false; const adb = requireAdb(); const user = activeUser();
+  if (state.operation || state.command || (installer.busy && !lockHeld)) throw new Error('Espera a que termine la operación en curso antes de instalar.');
   if (files.some(file => !file.name.toLowerCase().endsWith('.apk'))) throw new Error('Selecciona archivos APK.');
-  let split = false;
-  if (files.length > 1) split = await confirmAction('¿Son partes de una misma aplicación?', 'Elige «Instalar juntas» si son base.apk y sus split APK. Elige «Por separado» si son aplicaciones distintas.', 'Instalar juntas', 'Por separado');
-  if (!await confirmAction('Instalar aplicaciones en el coche', files.map(f => `${f.name} · ${formatBytes(f.size)}`).join('\n') + `\n\nSe instalarán para el usuario Android ${user}. Las aplicaciones existentes podrán actualizarse.`, 'Instalar')) return false;
-  assertSession(adb);
-  if (installer.pending || loadPendingInstall(globalThis.localStorage)) throw new Error('Comprueba la instalación anterior pendiente antes de iniciar otra.');
-  await withOperation('Instalando APK', async (session, signal) => {
-    const temporary = '/data/local/tmp/habro-install-' + crypto.randomUUID(); const paths = []; let installSession = null, commandRunning = false, installationInvoked = false;
-    try {
-      await shell(`mkdir -p ${quote(temporary)}`, session, { signal });
-      for (let i = 0; i < files.length; i++) { const path = temporary + '/' + i + '.apk'; paths.push(path); await pushFile(session, files[i], path, signal); }
-      if (split) {
-        const total = files.reduce((sum, file) => sum + file.size, 0);
-        const created = await shell(`pm install-create -r --user ${user} -S ${total}`, session, { signal });
-        installSession = created.stdout.match(/Success.*\[(\d+)\]/)?.[1]; if (!installSession) throw new Error(created.stdout.trim() || 'No se ha podido preparar la instalación.');
-        for (let i = 0; i < paths.length; i++) { signal.throwIfAborted(); const write = await shell(`pm install-write -S ${files[i].size} ${installSession} ${quote('part' + i + '.apk')} ${quote(paths[i])}`, session, { signal, timeout: 120000 }); if (!/\bSuccess\b/.test(write.stdout)) throw new Error(write.stdout.trim()); }
-        signal.throwIfAborted(); progress('Confirmando instalación…');
-        commandRunning = installationInvoked = true;
-        const committed = await shell(`pm install-commit ${installSession}`, session, { timeout: 120000 }); commandRunning = false;
-        if (!/\bSuccess\b/.test(committed.stdout)) throw new Error(committed.stdout.trim()); installSession = null; activity('Aplicación instalada con todos sus APK');
-      } else {
-        for (let i = 0; i < paths.length; i++) { signal.throwIfAborted(); progress('Instalando ' + files[i].name); commandRunning = installationInvoked = true; const result = await shell(`pm install -r --user ${user} ${quote(paths[i])}`, session, { timeout: 120000 }); commandRunning = false; if (!/\bSuccess\b/.test(result.stdout)) throw new Error(result.stdout.trim() || 'Android no confirmó la instalación.'); activity('APK instalado · ' + files[i].name); }
+  const wasBusy = installer.busy; installer.busy = true; syncControls();
+  const execute = async () => {
+    let split = false;
+    if (files.length > 1) split = await confirmAction('¿Son partes de una misma aplicación?', 'Elige «Instalar juntas» si son base.apk y sus split APK. Elige «Por separado» si son aplicaciones distintas.', 'Instalar juntas', 'Por separado');
+    const targets = inspected || await inspectStandardApks(files, { split });
+    const permissionNotice = targets.some(m => hasPostInstallPermissions(m.packageName)) ? '\nEn instalaciones nuevas de EHB Agent o Beta se configurarán y comprobarán sus permisos automáticamente.' : '';
+    if (!await confirmAction('Instalar aplicaciones en el coche', files.map(f => `${f.name} · ${formatBytes(f.size)}`).join('\n') + `\n\nSe instalarán para el usuario Android ${user}. Las aplicaciones existentes podrán actualizarse.${permissionNotice}`, 'Instalar')) return false;
+    assertSession(adb);
+    if (installer.pending || loadPendingInstall(globalThis.localStorage)) throw new Error('Comprueba la instalación anterior pendiente antes de iniciar otra.');
+    const results = [];
+    await withOperation('Instalando APK', async (session, signal) => {
+      const transport = installerTransport(session), temporary = '/data/local/tmp/habro-install-' + crypto.randomUUID(), paths = [];
+      let installSession = null, commandRunning = false, installationInvoked = false, needsVerification = false, currentMetadata = null, permissionContext = null;
+      const finish = async metadata => {
+        const installed = await verifyInstallation(transport, metadata, user);
+        needsVerification = false;
+        installed.permissionReport = await configureInstalledPermissions(transport, metadata, user, permissionContext, signal);
+        results.push(installed); showVerifiedInstall(installed, metadata, user);
+        if (results.length > 1) showInstallBatch(results, user);
+      };
+      try {
+        await command(transport, `mkdir -p ${quote(temporary)}`, { signal });
+        for (let i = 0; i < files.length; i++) { const path = temporary + '/' + i + '.apk'; paths.push(path); await pushFile(session, files[i], path, signal); }
+        if (split) {
+          currentMetadata = targets[0];
+          permissionContext = await preparePermissionSetup(transport, currentMetadata, user, signal);
+          const total = files.reduce((sum, file) => sum + file.size, 0);
+          const created = await command(transport, `pm install-create -r --user ${user} -S ${total}`, { signal });
+          installSession = created.stdout.match(/Success.*\[(\d+)\]/)?.[1]; if (!installSession) throw new Error(created.stdout.trim() || 'No se ha podido preparar la instalación.');
+          for (let i = 0; i < paths.length; i++) { signal.throwIfAborted(); const write = await command(transport, `pm install-write -S ${files[i].size} ${installSession} ${quote('part' + i + '.apk')} ${quote(paths[i])}`, { signal, timeout: 120000 }); if (!/\bSuccess\b/.test(write.stdout)) throw new Error(write.stdout.trim()); }
+          signal.throwIfAborted(); progress('Confirmando instalación…');
+          commandRunning = installationInvoked = true;
+          const committed = await command(transport, `pm install-commit ${installSession}`, { timeout: 120000 }); commandRunning = false;
+          if (!/\bSuccess\b/.test(committed.stdout)) throw new Error(committed.stdout.trim());
+          installSession = null; needsVerification = true;
+          await finish(currentMetadata);
+        } else {
+          for (let i = 0; i < paths.length; i++) {
+            signal.throwIfAborted(); currentMetadata = targets[i];
+            permissionContext = await preparePermissionSetup(transport, currentMetadata, user, signal);
+            progress('Instalando ' + files[i].name); commandRunning = installationInvoked = true;
+            const result = await command(transport, `pm install -r --user ${user} ${quote(paths[i])}`, { timeout: 120000 }); commandRunning = false;
+            if (!/\bSuccess\b/.test(result.stdout)) throw new Error(result.stdout.trim() || 'Android no confirmó la instalación.');
+            needsVerification = true; await finish(currentMetadata);
+          }
+        }
+      } catch (error) {
+        if (Number.isInteger(error.exitCode) && !error.incomplete) commandRunning = false;
+        error.uncertain = commandRunning || needsVerification;
+        error.installationInvoked = installationInvoked;
+        error.metadata = currentMetadata; error.permissionContext = permissionContext;
+        if (error.uncertain && currentMetadata) installer.pending = { metadata: currentMetadata, user, serial: adb.serial, method: 'standard', ...permissionContext };
+        throw error;
+      } finally {
+        if (state.adb === session && !commandRunning) { if (installSession) await command(transport, `pm install-abandon ${installSession}`).catch(() => {}); await command(transport, `rm -rf ${quote(temporary)}`).catch(() => {}); }
       }
-    } catch (error) {
-      if (Number.isInteger(error.exitCode)) commandRunning = false;
-      error.uncertain = commandRunning || /\bSuccess\b/.test(error.stdout || '');
-      error.installationInvoked = installationInvoked; throw error;
-    } finally {
-      if (state.adb === session && !commandRunning) { if (installSession) await shell(`pm install-abandon ${installSession}`, session).catch(() => {}); await shell(`rm -rf ${quote(temporary)}`, session).catch(() => {}); }
+    });
+    if (state.adb === adb) {
+      await refreshApps().catch(() => activity('Instalación verificada. No se ha podido actualizar la lista de aplicaciones.', true));
+      toast(results.some(result => result.permissionReport?.status === 'partial') ? 'Instalación completada; revisa los permisos pendientes en el instalador.' : 'Instalación completada.');
     }
-  });
-  if (state.adb === adb) { await refreshApps().catch(() => activity('Instalación aceptada por Android. No se ha podido actualizar la lista de aplicaciones.', true)); toast('Instalación completada.'); }
-  return true;
+    return true;
+  };
+  try { return await (lockHeld ? execute() : withInstallerLock(adb, execute)); }
+  finally { installer.busy = wasBusy; syncControls(); }
 }
 async function saveStream(stream, handle, signal, label) {
   const writable = await handle.createWritable(); const reader = stream.getReader(); let total = 0;
@@ -549,6 +662,7 @@ $('installerFile').onchange = event => invoke(() => inspectInstallerFile(event.t
 $('installerMethod').onchange = () => { clearInstallerResult(); syncControls(); };
 $('installerStart').onclick = () => invoke(startGuidedInstall);
 $('installerVerify').onclick = () => invoke(verifyPendingInstall);
+$('installerRetryPermissions').onclick = () => invoke(retryInstalledPermissions);
 $('installerDismiss').onclick = () => { if (installer.pending?.method === 'desay') return; installer.pending = null; syncControls(); };
 $('installerSaveLog').onclick = () => downloadBlob(new Blob([$('installerLog').textContent], { type: 'text/plain;charset=utf-8' }), 'HABRO-instalacion-registro.txt');
 $('openEngineering').onclick = () => invoke(openEngineering);

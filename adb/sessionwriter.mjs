@@ -67,12 +67,12 @@ export async function verifyInstallation(transport, metadata, user = 0) {
   const result = await command(transport, `pm path --user ${user} ${quote(pkg)}`);
   const paths = packagePaths(result.stdout);
   if (paths.length !== metadata.splitNames.length + 1) throw failure('Android no ha confirmado todos los APK de la instalación.');
-  if (metadata.format === 'xapk') {
+  if (metadata.format === 'xapk' || metadata.format === 'split-apk') {
     const dump = await command(transport, `dumpsys package ${quote(pkg)}`);
     const start = dump.stdout.indexOf('Package [' + pkg + ']');
     const block = start < 0 ? '' : dump.stdout.slice(start).split(/\n\s*Package \[/)[0];
     const listed = /\bsplits=\[([^\]]*)\]/.exec(block)?.[1];
-    if (listed === undefined) throw failure('Android no ha permitido verificar las partes del XAPK.');
+    if (listed === undefined) throw failure('Android no ha permitido verificar las partes de la aplicación.');
     const names = listed.split(',').map(s => {
       const match = /^([A-Za-z0-9_.-]+)(?::\d+)?$/.exec(s.trim());
       if (!match) throw failure('Android ha devuelto una lista de partes no reconocida.');
@@ -80,7 +80,7 @@ export async function verifyInstallation(transport, metadata, user = 0) {
     });
     if (names.filter(name => name === 'base').length !== 1 || new Set(names).size !== names.length) throw failure('Android ha devuelto una lista de partes incompleta.');
     const splits = names.filter(s => s !== 'base').sort();
-    if (JSON.stringify(splits) !== JSON.stringify([...metadata.splitNames].sort())) throw failure('Las partes instaladas no coinciden con el XAPK elegido.');
+    if (JSON.stringify(splits) !== JSON.stringify([...metadata.splitNames].sort())) throw failure('Las partes instaladas no coinciden con los APK elegidos.');
   }
   return { packageName: pkg, versionCode: String(expected), paths };
 }
